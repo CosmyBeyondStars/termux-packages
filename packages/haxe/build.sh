@@ -15,6 +15,9 @@ TERMUX_PKG_BUILD_IN_SRC=true
 TERMUX_PKG_HOSTBUILD=true
 
 termux_step_host_build() {
+	if [[ "$TERMUX_ON_DEVICE_BUILD" == "true" ]]; then
+		return
+	fi
 	termux_setup_cmake
 	termux_setup_ninja
 
@@ -25,6 +28,7 @@ termux_step_host_build() {
 		"https://github.com/HaxeFoundation/neko/archive/refs/tags/v${_neko_version//./-}.tar.gz" \
 		"$_neko_archive" \
 		"$_neko_sha256"
+	rm -rf neko-src neko-build
 	mkdir -p neko-src neko-build
 	tar -xf "$_neko_archive" -C neko-src --strip-components=1
 	cmake -GNinja -S neko-src -B neko-build \
@@ -47,6 +51,7 @@ termux_step_host_build() {
 		"https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${_pcre2_version}/pcre2-${_pcre2_version}.tar.gz" \
 		"$_pcre2_archive" \
 		"$_pcre2_sha256"
+	rm -rf pcre2-src pcre2-build
 	mkdir -p pcre2-src pcre2-build
 	tar -xf "$_pcre2_archive" -C pcre2-src --strip-components=1
 	cmake -GNinja -S pcre2-src -B pcre2-build \
@@ -68,6 +73,7 @@ termux_step_host_build() {
 		"https://github.com/HaxeFoundation/haxe/releases/download/${_host_haxe_version}/haxe-${_host_haxe_version}-linux64.tar.gz" \
 		"$_host_haxe_archive" \
 		"$_host_haxe_sha256"
+	rm -rf host-haxe
 	mkdir -p host-haxe
 	tar -xf "$_host_haxe_archive" -C host-haxe --strip-components=1
 }
@@ -104,14 +110,32 @@ termux_step_pre_configure() {
 			CAML_LD_LIBRARY_PATH="$(opam var lib)/stublibs${CAML_LD_LIBRARY_PATH:+:$CAML_LD_LIBRARY_PATH}"
 			opam install --yes --no-depexts sedlex dune-configurator extlib camlp5 ctypes.0.24.0
 			# Append host opam lib path so Dune's native context keeps finding host packages.
-			printf 'path = "%s"\n' "$(opam var lib)" >> "$TERMUX_OCAML_FINDLIB_CONF"
+			local _host_opam_lib
+			_host_opam_lib="$(opam var lib)"
+			if ! grep -qF "path = \"${_host_opam_lib}\"" "$TERMUX_OCAML_FINDLIB_CONF"; then
+				printf 'path = "%s"\n' "$_host_opam_lib" >> "$TERMUX_OCAML_FINDLIB_CONF"
+			fi
 		)
 	else
-		opam init --yes --disable-sandboxing --no-setup --compiler=ocaml-system
-		eval "$(opam env)"
-		sed -i 's/ & < "3\.16"//' haxe.opam
-		opam pin add --yes haxe "$TERMUX_PKG_SRCDIR" --kind=path --no-action
-		opam install --yes --no-depexts haxe --deps-only
+		(
+			unset DESTDIR prefix PREFIX
+			export LUV_USE_SYSTEM_LIBUV=yes
+			opam init --yes --disable-sandboxing --no-setup --compiler=ocaml-system
+			eval "$(opam env)"
+			# Android's seccomp filter kills SYS_landlock_create_ruleset with SIGSYS.
+			local _dune_dir="$TERMUX_PKG_TMPDIR/dune-android"
+			rm -rf "$_dune_dir"
+			opam source dune --dir="$_dune_dir"
+			sed -i 's/^#if defined(__linux__) && defined(DUNE_SPAWN_HAS_LINUX_LANDLOCK_H)/#if defined(__linux__) \&\& !defined(__ANDROID__) \&\& defined(DUNE_SPAWN_HAS_LINUX_LANDLOCK_H)/' \
+				"$_dune_dir/otherlibs/stdune/src/spawn_stubs.c"
+			opam pin add --yes dune "$_dune_dir" --kind=path
+			opam install --yes --no-depexts pcre2
+			eval "$(opam env)"
+			export CAML_LD_LIBRARY_PATH
+			CAML_LD_LIBRARY_PATH="$(opam var lib)/stublibs${CAML_LD_LIBRARY_PATH:+:$CAML_LD_LIBRARY_PATH}"
+			sed -i 's/ & < "3\.16"//' haxe.opam
+			opam install --yes --no-depexts . --deps-only
+		)
 	fi
 }
 
@@ -127,9 +151,34 @@ termux_step_make() {
 	local _target_cflags="$CFLAGS"
 	local _target_ldflags="$LDFLAGS"
 
+	if [[ "$TERMUX_ON_DEVICE_BUILD" == "true" ]]; then
+		(
+			unset DESTDIR prefix PREFIX
+			eval "$(opam env)"
+			dune build --workspace dune-workspace.dev src-prebuild/prebuild.exe
+			_build/default/src-prebuild/prebuild.exe version 0 release "$TERMUX_PKG_VERSION" > src/compiler/version.ml
+			_build/default/src-prebuild/prebuild.exe libparams \
+				-cclib -L"$TERMUX_PREFIX/lib" \
+				-cclib -lpcre2-8 -cclib -lz -cclib -lmbedtls -cclib -lmbedx509 -cclib -lmbedcrypto -cclib -luv \
+				> lib.sexp
+			dune build --workspace dune-workspace.dev --profile=release -j"$TERMUX_PKG_MAKE_PROCESSES" _build/default/src/haxe.exe
+			cp -f _build/default/src/haxe.exe ./haxe
+		)
+		(
+			cd "$TERMUX_PKG_SRCDIR/extra/haxelib_src"
+			HAXE_STD_PATH="$TERMUX_PKG_SRCDIR/std" "$TERMUX_PKG_SRCDIR/haxe" client.hxml
+			nekotools boot -c run.n
+		)
+		# shellcheck disable=SC2086 # _target_cflags/_target_ldflags are word-split flags
+		"$_target_cc" $_target_cflags $_target_ldflags -I"$TERMUX_PREFIX/include" \
+			"$TERMUX_PKG_SRCDIR/extra/haxelib_src/run.c" \
+			-o ./haxelib -L"$TERMUX_PREFIX/lib" -lneko
+		return
+	fi
+
 	# 1. Build prebuild.exe on host to generate lib.sexp and version.ml.
 	(
-		unset DESTDIR CC CXX CFLAGS CXXFLAGS LDFLAGS CPPFLAGS AR RANLIB STRIP PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
+		unset DESTDIR prefix PREFIX CC CXX CFLAGS CXXFLAGS LDFLAGS CPPFLAGS AR RANLIB STRIP PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
 		eval "$(opam env)"
 		dune build --workspace dune-workspace.dev src-prebuild/prebuild.exe
 		_build/default/src-prebuild/prebuild.exe version 0 release "$TERMUX_PKG_VERSION" > src/compiler/version.ml
@@ -202,7 +251,7 @@ termux_step_make() {
 
 	# Build standalone host sedlex.ppx driver (runs natively on host during cross-compilation).
 	(
-		unset OCAMLFIND_CONF DESTDIR CC CXX CFLAGS CXXFLAGS LDFLAGS CPPFLAGS AR RANLIB STRIP PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
+		unset OCAMLFIND_CONF DESTDIR prefix PREFIX CC CXX CFLAGS CXXFLAGS LDFLAGS CPPFLAGS AR RANLIB STRIP PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
 		eval "$(opam env)"
 		local _ppx_dir="$TERMUX_PKG_TMPDIR/sedlex-ppx-driver"
 		mkdir -p "$_ppx_dir"
